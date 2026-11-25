@@ -160,7 +160,7 @@ pub async fn fetch_home(
    );
 
    let home_html = http
-      .get_via(proxy.as_ref(), "https://x.com", &home_headers)
+      .get_via(proxy.as_ref(), "https://x.com/home", &home_headers)
       .await
       .map_err(|err| format!("fetch x.com: {err}"))?
       .text()
