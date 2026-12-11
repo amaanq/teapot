@@ -339,9 +339,10 @@ impl ApiClient {
             | TwitterError::TweetCensored => Err(Error::TweetNotFound(error.message.clone())),
             // 326 locks *our* cookie session, not the profile the reader
             // opened, so it rotates the session like a dead token does.
-            TwitterError::Locked | TwitterError::InvalidToken | TwitterError::BadToken => {
-               Err(Error::SessionRejected(error.message.clone()))
-            },
+            TwitterError::Locked
+            | TwitterError::SessionSuspended
+            | TwitterError::InvalidToken
+            | TwitterError::BadToken => Err(Error::SessionRejected(error.message.clone())),
          };
       }
 
