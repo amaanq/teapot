@@ -103,10 +103,11 @@ impl Chain {
 /// A conversation view (tweet + context + replies).
 #[derive(Debug, Clone, Default)]
 pub struct Conversation {
-   pub tweet:   Tweet,
-   pub before:  Chain,
-   pub after:   Chain,
-   pub replies: PaginatedResult<Chain>,
+   pub tweet:                Tweet,
+   pub before:               Chain,
+   pub after:                Chain,
+   pub replies:              PaginatedResult<Chain>,
+   pub replies_need_account: bool,
 }
 
 /// User timeline.

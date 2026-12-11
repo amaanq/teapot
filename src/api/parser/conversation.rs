@@ -39,6 +39,7 @@ pub fn parse_conversation(
       let tweet = parse_tweet_object(tweet_data)?;
       return Ok(Conversation {
          tweet,
+         replies_need_account: true,
          ..Default::default()
       });
    }
@@ -172,5 +173,6 @@ pub fn parse_conversation(
       before,
       after,
       replies,
+      replies_need_account: false,
    })
 }

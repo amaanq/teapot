@@ -421,6 +421,14 @@ async fn conversation_page<'a>(
                      chain_items(chains: &conversation.replies.content, prefs: prefs)
                      load_more(feed: &feed, cursor: replies_cursor, seen: chain_ids(&conversation.replies.content))
                   </div>
+               } else if conversation.replies_need_account
+                  && prefs.open_on_x
+                  && !prefs.hide_replies
+                  && tweet.stats.replies > 0
+               {
+                  <div class="timeline-item show-more">
+                     <a href=(format!("https://x.com/{username}/status/{id}"))>"Replies on x.com"</a>
+                  </div>
                }
             }
             to_top(focus: "#m")

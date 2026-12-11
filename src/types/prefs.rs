@@ -31,6 +31,7 @@ pub struct Prefs {
    pub square_avatars:       bool,
    pub use_twemoji:          bool,
    pub sticky_nav:           bool,
+   pub open_on_x:            bool,
    pub font_size:            String,
    pub replace_twitter:      String,
    pub replace_youtube:      String,
@@ -57,6 +58,7 @@ impl Prefs {
          square_avatars:       true,
          use_twemoji:          true,
          sticky_nav:           true,
+         open_on_x:            false,
          font_size:            String::new(),
          replace_twitter:      config.preferences.replace_twitter.clone(),
          replace_youtube:      config.preferences.replace_youtube.clone(),
@@ -238,6 +240,7 @@ toggles! {
       "Hide community notes";
    SquareAvatars => square_avatars, "squareAvatars", Display, "Square profile pictures";
    UseTwemoji => use_twemoji, "useTwemoji", Display, "Use Twitter emoji (Twemoji)";
+   OpenOnX => open_on_x, "openOnX", Display, "Open pages that need an X account on x.com";
    Mp4Playback => mp4_playback, "mp4Playback", Media, "Enable mp4 video playback";
    MuteVideos => mute_videos, "muteVideos", Media, "Mute videos by default";
    AutoplayGifs => autoplay_gifs, "autoplayGifs", Media, "Autoplay gifs";

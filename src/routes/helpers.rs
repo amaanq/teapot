@@ -24,8 +24,12 @@ use topcoat::{
    },
    router::{
       Slot,
+      error::redirect,
       layout,
-      request::headers,
+      request::{
+         headers,
+         uri,
+      },
    },
    view::{
       View,
@@ -415,6 +419,10 @@ pub async fn error_layout(cx: &Cx, slot: Slot<'_>) -> topcoat::Result<impl View>
             let Some(err) = error.downcast_ref::<Error>() else {
                return Err(error);
             };
+            if matches!(err, Error::AccountRequired) && prefs.open_on_x {
+               return Err(redirect(format!("https://x.com{}", uri(cx))).into());
+            }
+
             let (status, title, message) = err.presentation();
             if status.is_server_error() {
                tracing::error!(error = ?err, "request failed");
