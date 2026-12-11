@@ -23,6 +23,8 @@ pub enum SessionKind {
    #[default]
    OAuth,
    Cookie,
+   #[serde(skip_deserializing)]
+   Guest,
 }
 
 /// Immutable session credentials, loaded once and `Arc`-shared.

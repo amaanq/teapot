@@ -284,17 +284,32 @@ impl ApiClient {
       }
    }
 
-   async fn bearer_and_tid(&self, api_path: &str) -> (&'static str, Option<String>) {
-      if !self.tid_enabled {
-         return (endpoints::BEARER_TOKEN_NO_TID, None);
+   /// A guest token only works under the bearer that activated it, so a guest
+   /// keeps [`endpoints::BEARER_TOKEN`] even without a transaction ID.
+   async fn bearer_and_tid(
+      &self,
+      api_path: &str,
+      kind: SessionKind,
+   ) -> (&'static str, Option<String>) {
+      let tid = if self.tid_enabled {
+         self.tid.generate(api_path).await
+      } else {
+         None
+      };
+      if tid.is_some() || kind == SessionKind::Guest {
+         (endpoints::BEARER_TOKEN, tid)
+      } else {
+         (endpoints::BEARER_TOKEN_NO_TID, None)
       }
+   }
+
+   async fn ready(&self, acquired: Result<SessionLease>) -> Result<SessionLease> {
+      let mut session = acquired?;
       self
-         .tid
-         .generate(api_path)
-         .await
-         .map_or((endpoints::BEARER_TOKEN_NO_TID, None), |tid| {
-            (endpoints::BEARER_TOKEN, Some(tid))
-         })
+         .sessions
+         .activate_guest(&mut session, &self.client)
+         .await?;
+      Ok(session)
    }
 
    /// Check for API-level errors in the raw response bytes.
@@ -410,8 +425,12 @@ impl ApiClient {
       drop(session);
       self.charge(endpoint).await?;
       let retry = match self
-         .sessions
-         .acquire_excluding(endpoint, retry_kind, Some(session_id))
+         .ready(
+            self
+               .sessions
+               .acquire_excluding(endpoint, retry_kind, Some(session_id))
+               .await,
+         )
          .await
       {
          Ok(retry) => retry,
@@ -437,7 +456,10 @@ impl ApiClient {
       kind: Option<SessionKind>,
    ) -> Result<SessionLease> {
       self.charge(endpoint).await?;
-      match self.sessions.acquire(endpoint, kind).await {
+      match self
+         .ready(self.sessions.acquire(endpoint, kind).await)
+         .await
+      {
          Ok(session) => Ok(session),
          Err(err) => {
             self.refund(endpoint).await;
@@ -452,9 +474,14 @@ impl ApiClient {
       &self,
       cookie_api: &str,
       oauth_api: &str,
+      guest_api: Option<&str>,
    ) -> Result<SessionLease> {
       self.charge(cookie_api).await?;
-      match self.sessions.acquire_by_kind(cookie_api, oauth_api).await {
+      let acquired = self
+         .sessions
+         .acquire_by_kind(cookie_api, oauth_api, guest_api)
+         .await;
+      match self.ready(acquired).await {
          Ok(session) => Ok(session),
          Err(err) => {
             self.refund(cookie_api).await;
@@ -510,7 +537,9 @@ impl ApiClient {
    {
       let (base_url, path) = match session.kind {
          SessionKind::OAuth => (endpoints::API_URL, endpoint.into()),
-         SessionKind::Cookie => (endpoints::GRAPHQL_URL, self.query_ids.resolve(endpoint)),
+         SessionKind::Cookie | SessionKind::Guest => {
+            (endpoints::GRAPHQL_URL, self.query_ids.resolve(endpoint))
+         },
       };
 
       let url = {
@@ -541,7 +570,7 @@ impl ApiClient {
       // a different one.
       let api_check = Self::check_api_errors(&bytes);
       if let Err(Error::SessionRejected(ref msg)) = api_check {
-         self.sessions.mark_rejected(session.id).await;
+         self.sessions.mark_rejected(session).await;
          return Err(Error::SessionRejected(msg.clone()));
       }
       if !limit_recorded && matches!(api_check, Err(Error::RateLimited)) {
@@ -634,7 +663,7 @@ impl ApiClient {
                && Self::check_api_errors(body.as_bytes())
                   .is_err_and(|err| matches!(err, Error::SessionRejected(_))))
          {
-            self.sessions.mark_rejected(session.id).await;
+            self.sessions.mark_rejected(session).await;
             return Err(Error::SessionRejected(format!("Status {status}: {body}")));
          }
 
@@ -676,32 +705,42 @@ impl ApiClient {
                   .map_err(|_| Error::Internal("invalid OAuth header value".into()))?,
             );
          },
-         SessionKind::Cookie => {
+         SessionKind::Cookie | SessionKind::Guest => {
             let api_path = format!("/i/api/graphql/{endpoint}");
-            let (bearer, tid) = self.bearer_and_tid(&api_path).await;
+            let (bearer, tid) = self.bearer_and_tid(&api_path, session.kind).await;
 
             headers.insert(
                header::AUTHORIZATION,
                header::HeaderValue::from_str(bearer)
                   .map_err(|_| Error::Internal("invalid bearer token value".into()))?,
             );
-            headers.insert(
-               "x-twitter-auth-type",
-               header::HeaderValue::from_static("OAuth2Session"),
-            );
-            headers.insert(
-               "x-csrf-token",
-               session
-                  .ct0
-                  .parse()
-                  .map_err(|_| Error::Internal("invalid ct0 header value".into()))?,
-            );
-            headers.insert(
-               header::COOKIE,
-               format!("auth_token={}; ct0={}", session.auth_token, session.ct0)
-                  .parse()
-                  .map_err(|_| Error::Internal("invalid cookie header value".into()))?,
-            );
+            if let Some(token) = session.guest_token() {
+               headers.insert(
+                  "x-guest-token",
+                  token
+                     .parse()
+                     .map_err(|_| Error::Internal("invalid guest token value".into()))?,
+               );
+            } else {
+               headers.insert(
+                  "x-twitter-auth-type",
+                  header::HeaderValue::from_static("OAuth2Session"),
+               );
+               headers.insert(
+                  "x-csrf-token",
+                  session
+                     .ct0
+                     .parse()
+                     .map_err(|_| Error::Internal("invalid ct0 header value".into()))?,
+               );
+               headers.insert(
+                  header::COOKIE,
+                  format!("auth_token={}; ct0={}", session.auth_token, session.ct0)
+                     .parse()
+                     .map_err(|_| Error::Internal("invalid cookie header value".into()))?,
+               );
+            }
+
             headers.insert(
                header::ORIGIN,
                header::HeaderValue::from_static("https://x.com"),
@@ -757,7 +796,7 @@ impl ApiClient {
          .charged_session(session_key, Some(SessionKind::Cookie))
          .await?;
 
-      let (bearer, tid) = self.bearer_and_tid(api_path).await;
+      let (bearer, tid) = self.bearer_and_tid(api_path, session.kind).await;
       let mut headers = header::HeaderMap::new();
       headers.insert(
          header::AUTHORIZATION,

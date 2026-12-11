@@ -147,6 +147,9 @@ pub enum Error {
    #[error("No sessions available")]
    NoSessions,
 
+   #[error("Only an account session can read this")]
+   AccountRequired,
+
    #[error("Invalid URL: {0}")]
    InvalidUrl(String),
 
@@ -219,6 +222,14 @@ impl Error {
                StatusCode::BAD_GATEWAY,
                "No answer from X",
                "X returned nothing for this request. Try again in a moment.",
+            )
+         },
+         Self::AccountRequired => {
+            (
+               StatusCode::SERVICE_UNAVAILABLE,
+               "Needs an account",
+               "X only shows search, lists, replies and media to logged-in accounts, and this \
+                instance has none working right now. Profiles and single posts still load.",
             )
          },
          // Out of sessions is an operator problem, not an upstream quota one.

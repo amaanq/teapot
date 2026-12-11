@@ -32,9 +32,18 @@ use std::{
    },
 };
 
+use axum::http::{
+   HeaderMap,
+   HeaderValue,
+   StatusCode,
+   header,
+};
 use data_encoding::BASE64;
 use ring::hmac;
-use serde::Serialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 use tokio::{
    fs,
    sync::{
@@ -48,7 +57,13 @@ use tokio::{
 };
 
 use crate::{
-   api::http::Proxy,
+   api::{
+      endpoints,
+      http::{
+         HttpClient,
+         Proxy,
+      },
+   },
    error::{
       Error,
       Result,
@@ -154,14 +169,31 @@ const STATE_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 
 const EDGE_BACKOFF_SECS: i64 = 30;
 
+const GUEST_SLOTS: usize = 5;
+
 struct SessionSlot {
    credentials:     Arc<SessionCredentials>,
    permits:         Arc<Semaphore>,
    max_concurrency: usize,
    egress:          StdRwLock<Arc<Egress>>,
+   guest_token:     Mutex<Option<String>>,
 }
 
 impl SessionSlot {
+   fn new(
+      credentials: SessionCredentials,
+      max_concurrency: usize,
+      egress: Arc<Egress>,
+   ) -> Arc<Self> {
+      Arc::new(Self {
+         credentials: Arc::new(credentials),
+         permits: Arc::new(Semaphore::new(max_concurrency)),
+         max_concurrency,
+         egress: StdRwLock::new(egress),
+         guest_token: Mutex::new(None),
+      })
+   }
+
    fn egress(&self) -> Arc<Egress> {
       Arc::clone(&self.egress.read().unwrap_or_else(PoisonError::into_inner))
    }
@@ -169,17 +201,19 @@ impl SessionSlot {
 
 /// A session and the concurrency permit held for its request lifetime.
 pub struct SessionLease {
-   slot:    Arc<SessionSlot>,
-   egress:  Arc<Egress>,
-   _permit: OwnedSemaphorePermit,
+   slot:        Arc<SessionSlot>,
+   egress:      Arc<Egress>,
+   guest_token: Option<String>,
+   _permit:     OwnedSemaphorePermit,
 }
 
 impl SessionLease {
    fn new(slot: &Arc<SessionSlot>, permit: OwnedSemaphorePermit) -> Self {
       Self {
-         slot:    Arc::clone(slot),
-         egress:  slot.egress(),
-         _permit: permit,
+         slot:        Arc::clone(slot),
+         egress:      slot.egress(),
+         guest_token: None,
+         _permit:     permit,
       }
    }
 
@@ -187,6 +221,19 @@ impl SessionLease {
    pub fn proxy(&self) -> Option<&Proxy> {
       self.egress.proxy.as_ref()
    }
+
+   pub fn guest_token(&self) -> Option<&str> {
+      self.guest_token.as_deref()
+   }
+}
+
+#[derive(Deserialize)]
+struct GuestActivation {
+   guest_token: String,
+}
+
+fn serves(kind: SessionKind, api: &str) -> bool {
+   kind != SessionKind::Guest || endpoints::GUEST_OPERATIONS.contains(&api)
 }
 
 impl Deref for SessionLease {
@@ -235,7 +282,8 @@ impl SessionPool {
       };
 
       let max_concurrency = usize::try_from(max_concurrent_requests.max(1)).unwrap_or(usize::MAX);
-      let mut sessions = Vec::with_capacity(parsed.len());
+      let slot_count = parsed.len() + GUEST_SLOTS;
+      let mut sessions = Vec::with_capacity(slot_count);
       let mut limits = BTreeMap::new();
       let mut egress = if proxies.is_empty() {
          VecDeque::from([Egress::new(None)])
@@ -246,7 +294,7 @@ impl SessionPool {
             .collect()
       };
       let assigned = egress
-         .drain(..parsed.len().min(egress.len()))
+         .drain(..slot_count.min(egress.len()))
          .collect::<Vec<_>>();
       if assigned.iter().any(|pinned| pinned.proxy.is_some()) {
          tracing::info!(
@@ -258,14 +306,9 @@ impl SessionPool {
 
       for (index, session) in parsed.into_iter().enumerate() {
          let (creds, lims) = session.into_credentials_and_limits();
-         let id = creds.id;
-         sessions.push(Arc::new(SessionSlot {
-            credentials: Arc::new(creds),
-            permits: Arc::new(Semaphore::new(max_concurrency)),
-            max_concurrency,
-            egress: StdRwLock::new(Arc::clone(&assigned[index % assigned.len()])),
-         }));
-         limits.insert(id, lims);
+         limits.insert(creds.id, lims);
+         let pinned = Arc::clone(&assigned[index % assigned.len()]);
+         sessions.push(SessionSlot::new(creds, max_concurrency, pinned));
       }
 
       let state = match state_path {
@@ -279,6 +322,22 @@ impl SessionPool {
          },
          None => None,
       };
+
+      for number in (1_i64..).take(GUEST_SLOTS) {
+         let id = -number;
+         let creds = SessionCredentials {
+            id,
+            username: format!("guest{number}"),
+            kind: SessionKind::Guest,
+            oauth_token: String::new(),
+            oauth_secret: String::new(),
+            auth_token: String::new(),
+            ct0: String::new(),
+         };
+         limits.insert(id, SessionLimits::default());
+         let pinned = Arc::clone(&assigned[sessions.len() % assigned.len()]);
+         sessions.push(SessionSlot::new(creds, max_concurrency, pinned));
+      }
 
       let pool = Self {
          sessions,
@@ -372,7 +431,13 @@ impl SessionPool {
       required_kind: Option<SessionKind>,
       excluded_id: Option<i64>,
    ) -> Result<SessionLease> {
-      self.acquire_with(|_| api, required_kind, excluded_id).await
+      self
+         .acquire_with(
+            |kind| serves(kind, api).then_some(api),
+            required_kind,
+            excluded_id,
+         )
+         .await
    }
 
    /// Acquire when the endpoint depends on which kind of session is chosen.
@@ -384,13 +449,15 @@ impl SessionPool {
       &self,
       cookie_api: &str,
       oauth_api: &str,
+      guest_api: Option<&str>,
    ) -> Result<SessionLease> {
       self
          .acquire_with(
             |kind| {
                match kind {
-                  SessionKind::OAuth => oauth_api,
-                  SessionKind::Cookie => cookie_api,
+                  SessionKind::OAuth => Some(oauth_api),
+                  SessionKind::Cookie => Some(cookie_api),
+                  SessionKind::Guest => guest_api,
                }
             },
             None,
@@ -464,6 +531,7 @@ impl SessionPool {
       self.sessions.iter().any(|slot| {
          slot.credentials.id != excluded_id
             && required_kind.is_none_or(|kind| slot.credentials.kind == kind)
+            && serves(slot.credentials.kind, api)
             && !slot.egress().blocked()
             && limits
                .get(&slot.credentials.id)
@@ -475,7 +543,7 @@ impl SessionPool {
 
    async fn acquire_with<'a>(
       &self,
-      api_for: impl Fn(SessionKind) -> &'a str + Send,
+      api_for: impl Fn(SessionKind) -> Option<&'a str> + Send,
       required_kind: Option<SessionKind>,
       excluded_id: Option<i64>,
    ) -> Result<SessionLease> {
@@ -485,47 +553,54 @@ impl SessionPool {
 
       let limits = self.limits.read().await;
       let start = self.cursor.fetch_add(1, Ordering::Relaxed);
-      let eligible = (0..self.sessions.len())
+      let (guests, accounts) = (0..self.sessions.len())
          .map(|offset| &self.sessions[(start.wrapping_add(offset)) % self.sessions.len()])
          .filter(|slot| {
             excluded_id != Some(slot.credentials.id)
                && required_kind.is_none_or(|kind| slot.credentials.kind == kind)
+               && api_for(slot.credentials.kind).is_some()
                && !limits
                   .get(&slot.credentials.id)
                   .is_some_and(|session_limits| session_limits.rejected)
          })
-         .collect::<Vec<_>>();
+         .partition::<Vec<_>, _>(|slot| slot.credentials.kind == SessionKind::Guest);
 
-      if eligible.is_empty() {
-         return Err(Error::NoSessions);
+      if accounts.is_empty() && guests.is_empty() {
+         return Err(if api_for(SessionKind::Guest).is_none() {
+            Error::AccountRequired
+         } else {
+            Error::NoSessions
+         });
       }
 
-      // Prefer a non-limited session with a permit immediately available.
-      for slot in &eligible {
-         let limited = slot.egress().blocked()
-            || limits
-               .get(&slot.credentials.id)
-               .is_some_and(|session_limits| {
-                  session_limits.is_limited(api_for(slot.credentials.kind))
-               });
-         if !limited && let Ok(permit) = Arc::clone(&slot.permits).try_acquire_owned() {
-            return Ok(SessionLease::new(slot, permit));
-         }
-      }
-
-      // Every usable session is busy, so queue on the next non-limited one.
-      let chosen = eligible
-         .iter()
-         .find(|slot| {
+      let chosen = {
+         let usable = |slot: &Arc<SessionSlot>| {
             !slot.egress().blocked()
-               && !limits
-                  .get(&slot.credentials.id)
-                  .is_some_and(|session_limits| {
-                     session_limits.is_limited(api_for(slot.credentials.kind))
-                  })
-         })
-         .copied()
-         .ok_or(Error::RateLimited)?;
+               && api_for(slot.credentials.kind).is_some_and(|api| {
+                  !limits
+                     .get(&slot.credentials.id)
+                     .is_some_and(|session_limits| session_limits.is_limited(api))
+               })
+         };
+
+         let mut queued = None;
+         for group in [&accounts, &guests] {
+            // Prefer a non-limited session with a permit immediately available.
+            for slot in group.iter().filter(|slot| usable(slot)) {
+               if let Ok(permit) = Arc::clone(&slot.permits).try_acquire_owned() {
+                  return Ok(SessionLease::new(slot, permit));
+               }
+            }
+
+            // Every usable session is busy, so queue on the next non-limited
+            // one.
+            queued = group.iter().find(|slot| usable(slot)).copied();
+            if queued.is_some() {
+               break;
+            }
+         }
+         queued.ok_or(Error::RateLimited)?
+      };
       drop(limits);
 
       let permit = Arc::clone(&chosen.permits)
@@ -581,12 +656,69 @@ impl SessionPool {
 
    /// Mark a session's credentials as refused, taking it out of rotation until
    /// the tokens are replaced.
-   pub async fn mark_rejected(&self, session_id: i64) {
+   pub async fn mark_rejected(&self, lease: &SessionLease) {
+      if lease.kind == SessionKind::Guest {
+         let mut token = lease.slot.guest_token.lock().await;
+         if *token == lease.guest_token {
+            *token = None;
+         }
+         drop(token);
+         return;
+      }
+
       let mut limits = self.limits.write().await;
 
-      if let Some(lim) = limits.get_mut(&session_id) {
+      if let Some(lim) = limits.get_mut(&lease.id) {
          lim.rejected = true;
       }
+   }
+
+   /// Give a guest lease its slot's token, activating a fresh one when the
+   /// slot has none. A no-op for account sessions.
+   pub(crate) async fn activate_guest(
+      &self,
+      lease: &mut SessionLease,
+      http: &HttpClient,
+   ) -> Result<()> {
+      if lease.kind != SessionKind::Guest {
+         return Ok(());
+      }
+
+      let mut token = lease.slot.guest_token.lock().await;
+      if token.is_none() {
+         let mut headers = HeaderMap::new();
+         headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static(endpoints::BEARER_TOKEN),
+         );
+         let response = http
+            .post_via(lease.proxy(), endpoints::GUEST_ACTIVATE_URL, &headers)
+            .await?;
+
+         if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            self.back_off_edge(lease);
+            return Err(Error::RateLimited);
+         }
+         if !response.status().is_success() {
+            return Err(Error::TwitterApi(format!(
+               "guest activation failed: {}",
+               response.status()
+            )));
+         }
+
+         let activation = response.json::<GuestActivation>().await?;
+         self
+            .limits
+            .write()
+            .await
+            .insert(lease.id, SessionLimits::default());
+         tracing::info!(session_id = lease.id, "activated a guest token");
+         *token = Some(activation.guest_token);
+      }
+
+      lease.guest_token.clone_from(&token);
+      drop(token);
+      Ok(())
    }
 
    /// Mark a session as globally rate limited.

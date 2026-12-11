@@ -225,7 +225,7 @@ impl ApiClient {
       let data = self
          .graphql_request::<UserResultData>(
             endpoints::GRAPH_USER_BY_ID,
-            &endpoints::user_by_id_vars(user_id),
+            &endpoints::rest_id_vars(user_id),
             endpoints::GQL_FEATURES,
             Some(endpoints::USER_FIELD_TOGGLES),
          )
@@ -362,6 +362,10 @@ impl ApiClient {
    }
 
    /// Get conversation/thread for a tweet.
+   #[expect(
+      clippy::significant_drop_tightening,
+      reason = "session lease is transferred into the complete upstream request"
+   )]
    pub async fn get_conversation(
       &self,
       tweet_id: &str,
@@ -369,12 +373,42 @@ impl ApiClient {
       ranking_mode: RankingMode,
    ) -> Result<Conversation> {
       snowflake(tweet_id)?;
-      let data = self
-         .graphql_request::<ConversationData>(
+      let session = self
+         .charged_session_by_kind(
             endpoints::GRAPH_TWEET_DETAIL,
-            &endpoints::tweet_detail_vars(tweet_id, cursor, ranking_mode),
+            endpoints::GRAPH_TWEET_DETAIL,
+            cursor
+               .is_none()
+               .then_some(endpoints::GRAPH_TWEET_RESULT_BY_ID),
+         )
+         .await?;
+      let (endpoint, variables, field_toggles, retry_kind) = match session.kind {
+         SessionKind::Guest => {
+            (
+               endpoints::GRAPH_TWEET_RESULT_BY_ID,
+               endpoints::rest_id_vars(tweet_id),
+               None,
+               Some(SessionKind::Guest),
+            )
+         },
+         SessionKind::OAuth | SessionKind::Cookie => {
+            (
+               endpoints::GRAPH_TWEET_DETAIL,
+               endpoints::tweet_detail_vars(tweet_id, cursor, ranking_mode),
+               Some(endpoints::TWEET_DETAIL_FIELD_TOGGLES),
+               None,
+            )
+         },
+      };
+
+      let data = self
+         .graphql_request_with_session::<ConversationData>(
+            session,
+            endpoint,
+            &variables,
             endpoints::GQL_FEATURES,
-            Some(endpoints::TWEET_DETAIL_FIELD_TOGGLES),
+            field_toggles,
+            retry_kind,
          )
          .await?;
       let mut conversation =
@@ -422,7 +456,11 @@ impl ApiClient {
    )]
    pub async fn get_user_media(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
       let session = self
-         .charged_session_by_kind(endpoints::GRAPH_USER_MEDIA, endpoints::GRAPH_USER_MEDIA_V2)
+         .charged_session_by_kind(
+            endpoints::GRAPH_USER_MEDIA,
+            endpoints::GRAPH_USER_MEDIA_V2,
+            None,
+         )
          .await?;
       let (endpoint, variables) = match session.kind {
          SessionKind::OAuth => {
@@ -431,7 +469,7 @@ impl ApiClient {
                endpoints::user_media_v2_vars(user_id, cursor),
             )
          },
-         SessionKind::Cookie => {
+         SessionKind::Cookie | SessionKind::Guest => {
             (
                endpoints::GRAPH_USER_MEDIA,
                endpoints::user_media_vars(user_id, cursor),
@@ -637,6 +675,7 @@ impl ApiClient {
          .charged_session_by_kind(
             endpoints::GRAPH_USER_TWEETS_AND_REPLIES,
             endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
+            None,
          )
          .await?;
       let (endpoint, variables, field_toggles) = match session.kind {
@@ -647,7 +686,7 @@ impl ApiClient {
                None,
             )
          },
-         SessionKind::Cookie => {
+         SessionKind::Cookie | SessionKind::Guest => {
             (
                endpoints::GRAPH_USER_TWEETS_AND_REPLIES,
                endpoints::user_tweets_and_replies_vars(user_id, cursor),
@@ -706,7 +745,7 @@ impl ApiClient {
           translationSource=Some(Google),feature=None,timeout=None,onlyCached=None/translation/\
           service/translateTweet"
       );
-      let (bearer, tid) = self.bearer_and_tid(&api_path).await;
+      let (bearer, tid) = self.bearer_and_tid(&api_path, session.kind).await;
 
       let mut headers = header::HeaderMap::new();
       headers.insert(

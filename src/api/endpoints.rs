@@ -25,6 +25,7 @@ pub const GRAPH_USER_TWEETS: &str = "N9_71NodX1yntoC5pa4IFw/UserTweets";
 pub const GRAPH_USER_MEDIA: &str = "36oKqyQ7E_9CmtONGjJRsA/UserMedia";
 pub const GRAPH_USER_MEDIA_V2: &str = "bp0e_WdXqgNBIwlLukzyYA/MediaTimelineV2";
 pub const GRAPH_TWEET_DETAIL: &str = "flqCy6kvOMolEquuRpOaHQ/TweetDetail";
+pub const GRAPH_TWEET_RESULT_BY_ID: &str = "sITyJdhRPpvpEjg4waUmTA/TweetResultByIdQuery";
 pub const GRAPH_SEARCH_TIMELINE: &str = "irezafrnzav4Ulf1vDkEBg/SearchTimeline";
 pub const GRAPH_LIST_BY_ID: &str = "cIUpT1UjuGgl_oWiY7Snhg/ListByRestId";
 pub const GRAPH_LIST_BY_SLUG: &str = "K6wihoTiTrzNzSF8y1aeKQ/ListBySlug";
@@ -54,6 +55,17 @@ pub const WEB_OPERATIONS: [&str; 12] = [
    GRAPH_RETWEETERS,
    GRAPH_AUDIO_SPACE,
 ];
+
+/// Operations X answers for a guest token. The rest give guests a bodyless
+/// 404, measured 2026-12-10.
+pub const GUEST_OPERATIONS: [&str; 4] = [
+   GRAPH_USER,
+   GRAPH_USER_TWEETS,
+   GRAPH_TWEET_RESULT_BY_ID,
+   GRAPH_AUDIO_SPACE,
+];
+
+pub const GUEST_ACTIVATE_URL: &str = "https://api.x.com/1.1/guest/activate.json";
 
 pub const BROADCAST_SHOW_PATH: &str = "/i/api/1.1/broadcasts/show.json";
 
@@ -233,7 +245,7 @@ struct RestIdVars<'a> {
    rest_id: &'a str,
 }
 
-pub fn user_by_id_vars(rest_id: &str) -> String {
+pub fn rest_id_vars(rest_id: &str) -> String {
    vars(&RestIdVars { rest_id })
 }
 

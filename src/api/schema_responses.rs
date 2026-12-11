@@ -188,7 +188,7 @@ impl SearchTimelineData {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct ConversationData {
-   #[serde(rename = "tweetResult")]
+   #[serde(rename = "tweetResult", alias = "tweet_result")]
    pub tweet_result:                             Option<NestedResult<TweetData>>,
    pub threaded_conversation_with_injections_v2: Option<TimelineInstructions>,
 }

@@ -558,6 +558,16 @@ impl HttpClient {
       self.send(proxy, Method::GET, uri, extra_headers).await
    }
 
+   /// Send a bodyless POST request through a chosen proxy.
+   pub async fn post_via(
+      &self,
+      proxy: Option<&Proxy>,
+      uri: &str,
+      extra_headers: &HeaderMap,
+   ) -> Result<Response> {
+      self.send(proxy, Method::POST, uri, extra_headers).await
+   }
+
    /// Send a HEAD request.
    pub async fn head(&self, uri: &str) -> Result<Response> {
       self.send(None, Method::HEAD, uri, &HeaderMap::new()).await
