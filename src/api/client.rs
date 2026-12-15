@@ -424,24 +424,42 @@ impl ApiClient {
       );
       drop(session);
       self.charge(endpoint).await?;
-      let retry = match self
-         .ready(
-            self
-               .sessions
-               .acquire_excluding(endpoint, retry_kind, Some(session_id))
-               .await,
-         )
-         .await
-      {
-         Ok(retry) => retry,
-         Err(err) => {
-            self.refund(endpoint).await;
-            return first.and(Err(err));
-         },
-      };
-      self
-         .graphql_request_inner(&retry, endpoint, variables, features, field_toggles)
-         .await
+      let mut last = first;
+      let mut excluded = session_id;
+      loop {
+         let retry = match self
+            .ready(
+               self
+                  .sessions
+                  .acquire_excluding(endpoint, retry_kind, Some(excluded))
+                  .await,
+            )
+            .await
+         {
+            Ok(retry) => retry,
+            Err(err) => {
+               if excluded == session_id {
+                  self.refund(endpoint).await;
+               }
+               return match err {
+                  Error::AccountRequired => Err(err),
+                  _ => last.and(Err(err)),
+               };
+            },
+         };
+
+         let result = self
+            .graphql_request_inner(&retry, endpoint, variables, features, field_toggles)
+            .await;
+         let guest = retry.kind == SessionKind::Guest;
+         excluded = retry.id;
+         drop(retry);
+         if guest || !matches!(result, Err(Error::SessionRejected(_))) {
+            return result;
+         }
+
+         last = result;
+      }
    }
 
    /// Take a session for one upstream call, billing the caller first.

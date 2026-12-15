@@ -2,7 +2,14 @@
    clippy::module_name_repetitions,
    reason = "the module is the namespace and the prefix names the domain"
 )]
-use std::collections::BTreeMap;
+use std::{
+   collections::BTreeMap,
+   hash::{
+      DefaultHasher,
+      Hash as _,
+      Hasher as _,
+   },
+};
 
 use serde::{
    Deserialize,
@@ -43,13 +50,13 @@ pub struct SessionCredentials {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionLimits {
-   pub limited:    bool,
-   pub limited_at: i64,
+   pub limited:          bool,
+   pub limited_at:       i64,
    /// The credentials themselves were refused, which no amount of waiting
    /// fixes, so this is kept apart from the rate-limit state that expires.
-   #[serde(skip)]
-   pub rejected:   bool,
-   pub apis:       BTreeMap<String, RateLimit>,
+   pub rejected:         bool,
+   pub credentials_hash: u64,
+   pub apis:             BTreeMap<String, RateLimit>,
 }
 
 /// How long a globally-limited session stays limited before auto-recovery (15
@@ -120,6 +127,15 @@ pub struct Session {
 impl Session {
    /// Split into immutable credentials and mutable rate-limit state.
    pub fn into_credentials_and_limits(self) -> (SessionCredentials, SessionLimits) {
+      let mut hasher = DefaultHasher::new();
+      (
+         &self.oauth_token,
+         &self.oauth_secret,
+         &self.auth_token,
+         &self.ct0,
+      )
+         .hash(&mut hasher);
+
       (
          SessionCredentials {
             id:           self.id,
@@ -131,10 +147,11 @@ impl Session {
             ct0:          self.ct0,
          },
          SessionLimits {
-            limited:    self.limited,
-            limited_at: self.limited_at,
-            rejected:   false,
-            apis:       self.apis,
+            limited:          self.limited,
+            limited_at:       self.limited_at,
+            rejected:         false,
+            credentials_hash: hasher.finish(),
+            apis:             self.apis,
          },
       )
    }

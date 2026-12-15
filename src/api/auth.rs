@@ -361,7 +361,12 @@ impl SessionPool {
             let mut restored = 0_usize;
             for (id, saved_limits) in saved {
                if let Some(slot) = limits.get_mut(&id) {
+                  let credentials_hash = slot.credentials_hash;
                   *slot = saved_limits;
+                  if slot.credentials_hash != credentials_hash {
+                     slot.rejected = false;
+                     slot.credentials_hash = credentials_hash;
+                  }
                   restored += 1;
                }
             }
@@ -671,6 +676,8 @@ impl SessionPool {
       if let Some(lim) = limits.get_mut(&lease.id) {
          lim.rejected = true;
       }
+      drop(limits);
+      self.persist_now().await;
    }
 
    /// Give a guest lease its slot's token, activating a fresh one when the
