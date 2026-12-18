@@ -755,17 +755,27 @@ impl SessionPool {
    /// permit, since those pages are outside the per-session API rate limits.
    pub(crate) async fn web_session(&self) -> Option<(String, Option<Proxy>)> {
       let limits = self.limits.read().await;
-      let usable = self
+      let is_cookie = |slot: &&Arc<SessionSlot>| {
+         let creds = &slot.credentials;
+         creds.kind == SessionKind::Cookie && !creds.auth_token.is_empty() && !creds.ct0.is_empty()
+      };
+
+      let healthy = self
          .sessions
          .iter()
+         .filter(is_cookie)
          .filter(|slot| {
-            let creds = &slot.credentials;
-            creds.kind == SessionKind::Cookie
-               && !creds.auth_token.is_empty()
-               && !creds.ct0.is_empty()
-               && !limits.get(&creds.id).is_some_and(|lim| lim.rejected)
+            !limits
+               .get(&slot.credentials.id)
+               .is_some_and(|lim| lim.rejected)
          })
          .collect::<Vec<_>>();
+      let usable = if healthy.is_empty() {
+         self.sessions.iter().filter(is_cookie).collect::<Vec<_>>()
+      } else {
+         healthy
+      };
+
       let slot =
          usable.get(self.web_cursor.fetch_add(1, Ordering::Relaxed) % usable.len().max(1))?;
       let creds = &slot.credentials;
