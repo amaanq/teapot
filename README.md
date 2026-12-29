@@ -23,6 +23,19 @@ A privacy-focused Twitter/X frontend written in Rust.
 cargo build --release
 ```
 
+Or with Nix (pre-built binaries for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` are cached on [ci.amaanq.com](https://ci.amaanq.com) and declared in `flake.nix` `nixConfig`):
+
+```bash
+nix build --accept-flake-config github:amaanq/teapot
+```
+
+To configure the binary cache permanently in `nix.conf` or NixOS `nix.settings`:
+
+```ini
+extra-substituters = https://ci.amaanq.com/nix-cache
+extra-trusted-public-keys = ci.amaanq.com-1:nvZpUFAtJsa1V6q0l5SpCHzqDQSBan+ofJ5F6K+Zjv0=
+```
+
 ## Configuration
 
 1. Copy the example config:

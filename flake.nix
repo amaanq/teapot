@@ -1,6 +1,13 @@
 {
   description = "A privacy-focused Twitter/X frontend";
 
+  nixConfig = {
+    extra-substituters = [ "https://ci.amaanq.com/nix-cache" ];
+    extra-trusted-public-keys = [
+      "ci.amaanq.com-1:nvZpUFAtJsa1V6q0l5SpCHzqDQSBan+ofJ5F6K+Zjv0="
+    ];
+  };
+
   outputs =
     args:
     let
